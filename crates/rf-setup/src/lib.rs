@@ -180,7 +180,7 @@ fn verify(key: &[u8; 64], sum: &[u8; 32], sig: &[u8; 64]) -> bool {
     let mut k = BCRYPT_KEY_HANDLE::default();
     // SAFETY: the blob is a BCRYPT_ECCKEY_BLOB with its key; the handle is destroyed after its one use
     unsafe {
-        // (a point that is not on the curve, such as the tree's zeros, is refused here)
+        // (a point that is not on the curve, such as all zeros, is refused here)
         if BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, None, BCRYPT_ECCPUBLIC_BLOB, &mut k, &blob, 0).is_err() {
             return false;
         }
@@ -302,7 +302,7 @@ mod tests {
         for bad in [&b""[..], b"00", b"not hex at all", &[b'0'; 128]] {
             assert_eq!(open_checked(&good, NAME, bad, &key).err(), Some(Fail::Signature));
         }
-        assert_eq!(open_checked(&good, NAME, TEST_SIG.as_bytes(), &[0; 64]).err(), Some(Fail::Signature), "the tree's empty key takes nothing");
+        assert_eq!(open_checked(&good, NAME, TEST_SIG.as_bytes(), &[0; 64]).err(), Some(Fail::Signature), "an empty key takes nothing");
         let changed = file("changed", b"hello setuq");
         assert_eq!(open_checked(&changed, NAME, TEST_SIG.as_bytes(), &key).err(), Some(Fail::Signature));
         let _ = (std::fs::remove_file(good), std::fs::remove_file(changed));

@@ -1,8 +1,8 @@
 //! The icon, the version resource and the manifest of rustyfiles-installer.exe, and the public key it checks downloads with.
 
 fn main() {
-    // key.pub: the 64 bytes of a P-256 public key in hex. The one in the tree is all zeros until the real key exists: a build with it
-    // accepts nothing. A trial build names its own key file here.
+    // key.pub: the 64 bytes of our P-256 public key in hex (the private half is the GitHub secret RF_SETUP_PRIVATE_KEY). A trial
+    // build names its own key file here.
     println!("cargo:rerun-if-env-changed=RF_SETUP_KEY");
     println!("cargo:rerun-if-env-changed=RF_SETUP_BASE");
     let here = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
