@@ -324,6 +324,12 @@ impl Folder {
         // last, whichever way the column is sorted (issue 1348: folders stayed in name order)
         let sizes = self.dir_sizes.read().unwrap().clone();
         let by_size = matches!(column, SortColumn::Size) && !sizes.is_empty();
+        let by_name = SortSpec {
+            key: SortColumn::Name.into(),
+            dir: if ascending { SortDir::Asc } else { SortDir::Desc },
+            dirs_first: false,
+            files_first: false,
+        };
         let size_of = |e: &Entry| if e.is_dir() { sizes.get(&*e.name).copied() } else { Some(e.size) };
         let cmp = |&a: &u32, &b: &u32| -> std::cmp::Ordering {
             let (ea, eb) = (&self.entries[a as usize], &self.entries[b as usize]);
@@ -333,7 +339,10 @@ impl Folder {
             {
                 return is_unread(ea).cmp(&is_unread(eb));
             }
-            if by_size && (ea.is_dir() || eb.is_dir()) {
+            // Every pair goes this way, two files too: with another tie-break for them than for a
+            // file and a folder of one size the order contradicted itself, which Rust's sort may
+            // answer with a panic (issue 9034)
+            if by_size {
                 if folders_first && ea.is_dir() != eb.is_dir() {
                     return if ea.is_dir() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
                 }
@@ -343,7 +352,10 @@ impl Folder {
                     (None, Some(_)) => std::cmp::Ordering::Greater,
                     (None, None) => std::cmp::Ordering::Equal,
                 };
-                return o.then_with(|| ea.name.to_lowercase().cmp(&eb.name.to_lowercase()));
+                return o.then_with(|| match &then {
+                    Some(t) => t.compare(ea, eb),
+                    None => by_name.compare(ea, eb),
+                });
             }
             match &then {
                 Some(t) => spec.compare_key(ea, eb).then_with(|| t.compare(ea, eb)),
@@ -852,6 +864,24 @@ mod tests {
         assert!(f.row_of(".secret".into()).is_some());
         assert_eq!(folder_size(d.display().to_string()), 5);
         assert!(matches!(Folder::open(d.join("nope").display().to_string(), SortColumn::Name, true, false, false), Err(FsError::NotFound { .. })));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    // issue 9034: two files of one size and a file and a folder of one size were told apart by
+    // different rules, so a came before b, b before c and c before a
+    #[test]
+    fn files_and_folders_of_one_size_follow_one_order() {
+        let d = tempfile_dir("onesize");
+        fs::write(d.join("a"), b"").unwrap();
+        fs::create_dir_all(d.join("b")).unwrap();
+        fs::write(d.join("c"), b"").unwrap();
+        let f = Folder::open(d.display().to_string(), SortColumn::Name, true, false, false).unwrap();
+        f.set_dir_sizes([("b".to_string(), 0u64)].into_iter().collect());
+        let names = || (0..f.count()).map(|r| f.item(r).unwrap().name).collect::<Vec<String>>();
+        f.arrange(SortColumn::Size, false, false, true, String::new(), None, true);
+        assert_eq!(names(), ["c", "b", "a"]);
+        f.arrange(SortColumn::Size, true, false, true, String::new(), None, true);
+        assert_eq!(names(), ["a", "b", "c"]);
         fs::remove_dir_all(&d).unwrap();
     }
 
