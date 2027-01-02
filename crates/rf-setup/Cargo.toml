@@ -1,0 +1,26 @@
+[package]
+name = "rf-setup"
+description = "The small installer that never changes: it fetches the current Setup, checks its signature and runs it"
+# Its own version, NOT the workspace's: this file is built once and the same bytes are offered with every release, so that an
+# antivirus engine or SmartScreen that has judged it once does not start over each time.
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rf_setup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustyfiles-installer"
+path = "src/main.rs"
+# (the task dialog comes from comctl32 6, which needs this program's manifest: a test program has none and would not start)
+test = false
+
+[build-dependencies]
+embed-resource = "3"
+
+# Nothing that is not needed: Windows' own HTTP, hashing and signature check.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
