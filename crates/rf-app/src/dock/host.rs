@@ -3761,7 +3761,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     }
     let mut fresh = fresh;
     // (the compact tray: the strip is laid out again when the switch changed)
-    super::tray_strip::apply_compact(fresh.dock_tray_compact, fresh.dock_tray_two_rows, fresh.dock_tray_chevron_left, cx);
+    super::tray_strip::apply_compact(fresh.dock_tray_compact, fresh.dock_tray_wide, fresh.dock_tray_two_rows, fresh.dock_tray_chevron_left, cx);
     // (the same for "show all tray icons": the strip has no cap then, and the island grows to the left as far as its icons need)
     super::tray_strip::apply_all_icons(fresh.dock_tray_all_icons, cx);
     // A size slider that is being dragged (or just was) is ahead of the file: the file may hold an earlier step of the same drag.
@@ -4503,6 +4503,11 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     }
                     Command::Reload => cx.update(reload),
                     Command::Snip => cx.update(crate::snip::start),
+                    Command::Start => {
+                        if !cx.update(super::toggle_start) {
+                            log::warn!("start: asked for with {}, but the panel could not be opened", control::START_ARG);
+                        }
+                    }
                     Command::ToggleNotifications => cx.update(|cx| super::panel::toggle_notifications_on(MonId::HOME, cx)),
                     Command::ToggleCalendar => cx.update(|cx| super::panel::toggle_calendar_on(MonId::HOME, cx)),
                     Command::ToggleStart => cx.update(|cx| super::panel::toggle_start_on(MonId::HOME, cx)),

@@ -943,6 +943,8 @@ struct Tab {
     last_front: u64,
     /// When it was last used, for "Next / Previous tab in recently used order".
     used: TabUse,
+    /// The sidebar's folder tree as this tab left it (`Settings::sidebar_tree_per_tab`).
+    tree: sidebar_tree::TabTree,
 }
 
 /// When a tab was last used (issue 5967). Kept in the tab, so that moving, closing or splitting tabs cannot mix the order up.
@@ -967,6 +969,7 @@ impl Tab {
             back_to: None,
             last_front: now_secs(),
             used: TabUse::default(),
+            tree: Default::default(),
         }
     }
 
@@ -1752,6 +1755,12 @@ pub(crate) fn reread_archive(archive: &Path, cx: &mut App) {
             v.update(cx, |v, cx| v.reread_archive(archive, cx));
         }
     }
+}
+
+/// Keeps `loc` open while its tab goes to a window of its own: the tab here is gone before that window is made, and an archive's
+/// password would be asked for again there ([`crate::archive_view::OpenPlace`]).
+fn stays_open(loc: &Location) -> Option<crate::archive_view::OpenPlace> {
+    loc.path().map(|p| crate::archive_view::OpenPlace::new(p.to_path_buf()))
 }
 
 /// Whether any app window (not a menu / flyout popup) is still open.
@@ -6398,6 +6407,7 @@ impl Workspace {
         for tree in self.side_tree.views() {
             tree.update(cx, |t, cx| t.release_paths(gone.paths, cx));
         }
+        self.tabs.iter_mut().for_each(|t| t.tree.release_paths(gone.paths));
     }
 
     fn release_drive(&mut self, letter: char, cx: &mut Context<Self>) {
@@ -6417,6 +6427,7 @@ impl Workspace {
         for tree in self.side_tree.views() {
             tree.update(cx, |t, cx| t.release_drive(letter, cx));
         }
+        self.tabs.iter_mut().for_each(|t| t.tree.release_drive(letter));
         self.preview.update(cx, |pv, cx| pv.release_drive(letter, cx));
         self.images.update(cx, |c, _| c.cancel_pending());
         cx.notify();
@@ -8288,7 +8299,10 @@ impl Workspace {
                     )
                     .on_mouse_down(
                         MouseButton::Middle,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| this.close_tab(i, window, cx)),
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(i, window, cx);
+                        }),
                     )
                     .on_mouse_down(
                         MouseButton::Right,
@@ -8356,7 +8370,8 @@ impl Workspace {
                             MouseButton::Middle,
                             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                 if ev.position.y < strip_bottom {
-                                    this.close_tab(i, window, cx)
+                                    cx.stop_propagation();
+                                    this.close_tab(i, window, cx);
                                 }
                             }),
                         )
@@ -8420,6 +8435,7 @@ impl Workspace {
                 .child(Icon::new(L::ChevronDown).size(icon::SM))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.tab_dropdown_open = !this.tab_dropdown_open;
                     cx.notify();
@@ -8543,6 +8559,7 @@ impl Workspace {
                     .text_xs()
                     .text_color(p.text_secondary)
                     .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Kayıtlı oturum"), cx)))
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                     .child(Icon::new(L::Layers).size(px(SESSION_ICON_SIZE)).text_color(p.accent))
                     .child(div().min_w_0().truncate().child(name))
             })
@@ -8591,6 +8608,7 @@ impl Workspace {
                                 .child(Icon::new(if is_compact { L::PictureInPicture2 } else { L::PanelLeft }).size(icon::MD))
                                 .occlude()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if narrow_sidebar {
                                         this.narrow_sidebar_open = !this.narrow_sidebar_open;
@@ -8623,6 +8641,17 @@ impl Workspace {
                             let last = this.tabs.len().saturating_sub(1);
                             this.move_tab(d.ix, last, window, cx)
                         }))
+                        // a middle click on the empty part of the tab bar (or "+") opens a new tab when the setting is on;
+                        // tabs and other controls stop propagation so they keep their own behaviour
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                if cx.global::<crate::settings::Settings>().middle_click_opens_tab {
+                                    cx.stop_propagation();
+                                    this.open_new_tab(window, cx);
+                                }
+                            }),
+                        )
                     }),
         )
     }
@@ -8668,7 +8697,17 @@ impl Workspace {
             .pb_1()
             .gap_1()
             .overflow_y_scroll()
-            .track_scroll(&self.tab_scroll);
+            .track_scroll(&self.tab_scroll)
+            // a middle click on the empty part below the tabs opens a new tab when the setting is on (each tab stops propagation)
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    if cx.global::<crate::settings::Settings>().middle_click_opens_tab {
+                        cx.stop_propagation();
+                        this.open_new_tab(window, cx);
+                    }
+                }),
+            );
         for i in 0..self.tabs.len() {
             if i == pinned_n && pinned_n > 0 && pinned_n < self.tabs.len() {
                 list = list.child(div().flex_shrink_0().h(px(1.)).mx_1().my_1().bg(p.divider));
@@ -8738,6 +8777,15 @@ impl Workspace {
             .child(Icon::new(L::Plus).size(icon::SM))
             .when(!collapsed, |d| d.child(t!("Yeni sekme")))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    if cx.global::<crate::settings::Settings>().middle_click_opens_tab {
+                        cx.stop_propagation();
+                        this.open_new_tab(window, cx);
+                    }
+                }),
+            )
             .on_click(cx.listener(|this, _, window, cx| this.open_new_tab(window, cx)))
             // a right click lists every tab, to find one among many (discussion 1101), as the strip's "+" does
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -8962,7 +9010,10 @@ impl Workspace {
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| this.close_tab(i, window, cx)),
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.close_tab(i, window, cx);
+                }),
             )
             .on_mouse_down(
                 MouseButton::Right,
@@ -10148,7 +10199,9 @@ impl Workspace {
                         // the new window's corner where the pointer is, a little up and left so the tab strip is under it
                         let mut b = window.bounds();
                         b.origin = point(px(at.0 as f32 / scale - 60.), px(at.1 as f32 / scale - 16.));
+                        let open = stays_open(&loc);
                         cx.defer(move |cx| {
+                            let _open = open;
                             crate::open_main_window_in_front_at(Some(loc), Some(WindowBounds::Windowed(b)), cx);
                         });
                     }
@@ -10177,7 +10230,9 @@ impl Workspace {
         let mut b = window.bounds();
         b.origin.x += px(48.);
         b.origin.y += px(48.);
+        let open = stays_open(&loc);
         cx.defer(move |cx| {
+            let _open = open;
             crate::open_main_window_in_front_at(Some(loc), Some(WindowBounds::Windowed(b)), cx);
         });
     }
