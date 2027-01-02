@@ -718,4 +718,46 @@ mod tests {
         println!("{took:?}");
         out.save(std::env::var("RF_GLASS_ICON_OUT").unwrap()).unwrap();
     }
+
+    /// The icons of a file list on a light and a dark page, each also on a selected row: `RF_GLASS_ICON_OUT=<png>`, and in
+    /// `RF_GLASS_ICON_IN` files that lie in the second folder.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "makes a picture to look at"]
+    fn a_picture_of_the_list_icons() {
+        let inside: Vec<Paper> = std::env::var("RF_GLASS_ICON_IN").unwrap_or_default().split('|').filter(|p| !p.is_empty())
+            .filter_map(|p| crate::glass_inside::paper_of(std::path::Path::new(p), 192)).collect();
+        let pages = [(true, [0xf9u8, 0xf9, 0xf9]), (true, [0xcc, 0xe4, 0xf7]), (false, [0x20, 0x20, 0x20]), (false, [0x1f, 0x3a, 0x52])];
+        let (row_h, mut took) = (220u32, Vec::new());
+        let mut out = image::RgbaImage::new(1500, row_h * pages.len() as u32);
+        for (row, (light, back)) in pages.into_iter().enumerate() {
+            let top = row as u32 * row_h;
+            for y in top..top + row_h {
+                (0..out.width()).for_each(|x| out.put_pixel(x, y, image::Rgba([back[0], back[1], back[2], 255])));
+            }
+            let mut x = 20;
+            for (side, scale) in [(16, 1.0), (20, 1.0), (32, 1.0), (48, 1.0), (96, 1.0), (176, 1.5)] {
+                let shape = Shape::new(side, scale);
+                for kind in 0..3 {
+                    let t = std::time::Instant::now();
+                    let b = match kind {
+                        0 => draw(&shape, Behind::List { light }, &[]),
+                        1 => draw(&shape, Behind::List { light }, &inside),
+                        _ => draw_zip(&shape, Behind::List { light }),
+                    };
+                    took.push((side, t.elapsed()));
+                    for (i, p) in b.data.chunks_exact(4).enumerate() {
+                        let (px, py) = (x + i as u32 % side, top + (row_h - side) / 2 + i as u32 / side);
+                        let o = out.get_pixel_mut(px, py);
+                        for c in 0..3 {
+                            o[c] = ((p[2 - c] as u32 * p[3] as u32 + o[c] as u32 * (255 - p[3] as u32)) / 255) as u8;
+                        }
+                    }
+                    x += side + 14;
+                }
+            }
+        }
+        println!("{took:?}");
+        out.save(std::env::var("RF_GLASS_ICON_OUT").unwrap()).unwrap();
+    }
 }

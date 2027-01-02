@@ -451,7 +451,7 @@ mod category_tests {
             (P::Files, Some(Category::Folder), None),
             (P::All, None, None),
         ] {
-            let rows = RowIcons { previews: true, windows, dark: false, side: gpui::px(16.) };
+            let rows = RowIcons { previews: true, windows, dark: false, glass: false, side: gpui::px(16.) };
             assert_eq!(rows.fallback(true, || folder.expect("unexpected folder lookup")), folder);
             assert_eq!(rows.fallback(false, || file.expect("unexpected file probe")), file);
         }
