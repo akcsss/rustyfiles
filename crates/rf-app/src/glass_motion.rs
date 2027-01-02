@@ -48,7 +48,8 @@ impl Motion {
         (((self.at * STEPS as f32).round().max(0.0) as usize).min(ready), moving)
     }
 
-    pub fn shut(&self) -> bool {
+    #[cfg(test)]
+    fn shut(&self) -> bool {
         !self.open && self.at == 0.0
     }
 }
