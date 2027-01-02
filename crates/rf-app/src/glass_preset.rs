@@ -45,13 +45,22 @@ pub(crate) fn of(s: &Settings) -> Option<Preset> {
     }
 }
 
+/// HyperGlass becomes the windows' material. The folders and zips turn to glass with it (the owner's word, 2027-01-02); their switch
+/// is their own and can be turned off again, and choosing the material a second time does not turn it back on.
+pub(crate) fn choose_window_glass(s: &mut Settings) {
+    if s.backdrop != BackdropPref::Glass {
+        s.backdrop = BackdropPref::Glass;
+        s.hyperglass_icons = true;
+    }
+}
+
 /// Writes a set-up. A window or menu material that is not HyperGlass is kept when glass leaves it (a Mica or Acrylic chosen by
 /// hand stays); one that is HyperGlass goes back to its default.
 pub(crate) fn apply(s: &mut Settings, preset: Preset) {
     let d = Settings::default();
     let glass = preset == Preset::Everywhere;
     if glass {
-        s.backdrop = BackdropPref::Glass;
+        choose_window_glass(s);
         if s.menu_material != MenuMaterial::Glass {
             s.menu_material = MenuMaterial::Automatic;
         }
@@ -106,10 +115,25 @@ mod tests {
         assert_eq!(of(&s), Some(Preset::DockOnly));
     }
 
-    /// It writes only the five settings it names.
+    /// The owner, 2027-01-02: turning HyperGlass on turns the glass icons on too; their own switch stays the last word.
     #[test]
-    fn a_preset_writes_only_its_five_settings() {
-        let fields = ["backdrop", "menu_material", "dock_opaque", "dock_switcher_glass", "picker_see_through"];
+    fn the_icons_turn_to_glass_with_the_windows_once() {
+        let mut s = Settings::default();
+        choose_window_glass(&mut s);
+        assert!(s.backdrop == BackdropPref::Glass && s.hyperglass_icons);
+        s.hyperglass_icons = false;
+        choose_window_glass(&mut s);
+        apply(&mut s, Preset::Everywhere);
+        assert!(!s.hyperglass_icons);
+        let mut s = Settings::default();
+        apply(&mut s, Preset::DockOnly);
+        assert!(!s.hyperglass_icons);
+    }
+
+    /// It writes only the five settings it names, and the icons that turn to glass with the windows.
+    #[test]
+    fn a_preset_writes_only_its_own_settings() {
+        let fields = ["backdrop", "menu_material", "dock_opaque", "dock_switcher_glass", "picker_see_through", "hyperglass_icons"];
         for preset in Preset::ALL {
             let mut s = Settings::default();
             apply(&mut s, preset);

@@ -645,12 +645,12 @@ fn turn(item: Item, on: bool, cx: &mut App) {
         }),
         Item::Glass => {
             settings::update(cx, |s| {
-                s.backdrop = if on {
-                    BackdropPref::Glass
+                if on {
+                    crate::glass_preset::choose_window_glass(s);
                 } else if settings::materials_available() {
-                    BackdropPref::Mica
+                    s.backdrop = BackdropPref::Mica;
                 } else {
-                    BackdropPref::Solid
+                    s.backdrop = BackdropPref::Solid;
                 }
             });
             if on {

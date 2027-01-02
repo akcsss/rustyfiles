@@ -4519,7 +4519,7 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
     // (HyperGlass stays the shown choice while the graphics card is missing and Acrylic stands in for it; choosing it again tries the
     // glass once more, see `rf_settings::glass_gpu`)
     let shown = if s.backdrop == BackdropPref::Glass { BackdropPref::Glass } else { s.backdrop_in_use() };
-    let control = dropdown_then("backdrop", p, shown, choices, |s, v| s.backdrop = v, |v, cx| {
+    let control = dropdown_then("backdrop", p, shown, choices, |s, v| if v == BackdropPref::Glass { crate::glass_preset::choose_window_glass(s) } else { s.backdrop = v }, |v, cx| {
         if v == BackdropPref::Glass {
             crate::settings::set_glass_no_device(false);
             crate::settings::set_glass_card_slow(false);
