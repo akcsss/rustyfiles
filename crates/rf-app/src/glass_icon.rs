@@ -6,7 +6,8 @@
 //! this way it also works on a PC without a graphics card for the glass. The bend at the rim is the engine's own (`glass.hlsl`,
 //! `HeightProfile` and `RimShift`: a quartic edge and Snell's law at 1.5), so the folders and the Dock look like one material.
 
-use std::sync::{Arc, Mutex};
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rf_core::desktop::geom::Rgb;
 use rf_win::thumbs::Bgra;
@@ -67,6 +68,7 @@ const PLAIN_BELOW: f32 = 32.0;
 type Px = [f32; 3];
 
 /// The outline of one pane, as a distance field over the icon's box and a quarter of it around (what the blur reads).
+#[derive(Clone)]
 struct Pane {
     /// Distance to the outline, positive inside.
     depth: Vec<f32>,
@@ -91,6 +93,9 @@ pub struct Shape {
     /// The front of an empty folder, which is shut, and of one with papers in it.
     shut: Pane,
     open: Pane,
+    /// The same two with the lip down, made when a folder of this size opens for the first time.
+    shut_down: OnceLock<Pane>,
+    open_down: OnceLock<Pane>,
 }
 
 /// The corners of the back (with its tab on the left) and of the front (its lip rising to the right), in hundredths of the box:
@@ -104,6 +109,19 @@ const ZIP: [(f32, f32, f32); 4] = [(11., 12., 13.), (89., 12., 13.), (89., 89., 
 const SHEETS: [(f32, f32, f32); 3] = [(0., 0., 2.5), (-1.5, -3.5, -0.5), (-3., -7., -3.5)];
 /// Half the width and the height of a sheet, and where its middle is.
 const SHEET: (f32, f32, f32, f32) = (40., 34., 50., 50.);
+
+// An icon under the pointer opens (the design's "one hover"): the lip of a folder goes down and its papers fan out of it, the zipper of
+// a zip case runs down. The back keeps still.
+/// How far the lip goes down, and how much wider it gets on each side.
+const LIP_DOWN: f32 = 8.;
+const LIP_WIDER: f32 = 2.;
+/// Where the sheets go, from the front one to the last: how far to the side and up from their place at rest, and their lean (degrees).
+const FAN: [(f32, f32, f32); 3] = [(4., 11., 11.), (0., 15., 1.), (-3., 22., -13.)];
+/// How far down the zipper runs, and half the width of the opening at the top.
+const ZIP_RUN: f32 = 40.;
+const ZIP_GAP: f32 = 15.;
+/// The smallest icon that opens, logical pixels: on a smaller one the movement would be a flicker.
+const OPENS_FROM: f32 = 47.5;
 
 /// The shape for a side and a scale, shared by the workers of the file lists: its distance fields cost far more than one picture.
 /// Only as many are kept as one of the largest size weighs.
@@ -127,7 +145,26 @@ impl Shape {
     pub fn new(side: u32, scale: f32) -> Shape {
         let side = side.max(1) as usize;
         let pad = side / 4 + 1;
-        Shape { side, pad, scale: scale.max(0.5), back: Pane::new(&BACK, side, pad), shut: Pane::new(&SHUT, side, pad), open: Pane::new(&OPEN, side, pad) }
+        let pane = |corners| Pane::new(corners, side, pad);
+        Shape { side, pad, scale: scale.max(0.5), back: pane(&BACK), shut: pane(&SHUT), open: pane(&OPEN), shut_down: OnceLock::new(), open_down: OnceLock::new() }
+    }
+
+    /// The front pane with its lip `t` of the way down.
+    fn front(&self, papers: bool, t: f32) -> Cow<'_, Pane> {
+        let (rest, down, corners) = if papers { (&self.open, &self.open_down, &OPEN) } else { (&self.shut, &self.shut_down, &SHUT) };
+        if t <= 0.0 {
+            return Cow::Borrowed(rest);
+        }
+        let down = down.get_or_init(|| {
+            let lower = corners.map(|(x, y, reach)| if y < 60. { (if x < 10. { x - LIP_WIDER } else if x > 90. { x + LIP_WIDER } else { x }, y + LIP_DOWN, reach) } else { (x, y, reach) });
+            Pane::new(&lower, self.side, self.pad)
+        });
+        // (the two outlines are close: half way between their distances lies the outline half way between them)
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Cow::Owned(Pane {
+            depth: rest.depth.iter().zip(&down.depth).map(|(a, b)| mix(*a, *b)).collect(),
+            inward: rest.inward.iter().zip(&down.inward).map(|(a, b)| (mix(a.0, b.0), mix(a.1, b.1))).collect(),
+        })
     }
 
     /// How many papers a folder of this size shows: on a small one they would be no more than coloured lines.
@@ -243,6 +280,7 @@ fn blurred(src: &[Px], w: usize, sigma: f32) -> Vec<Px> {
 
 /// The picture in the making: `scene` is what the next pane looks through (the wallpaper and what is drawn on it so far), `out` the
 /// icon alone with its opacity (colour times opacity).
+#[derive(Clone)]
 struct Canvas {
     scene: Vec<Px>,
     out: Vec<([f32; 3], f32)>,
@@ -302,67 +340,148 @@ fn thin(behind: Behind) -> Option<f32> {
 }
 
 /// One pane: glass, or two flat colours on a small icon.
-fn pane(c: &mut Canvas, shape: &Shape, which: &Pane, front: bool, light: bool, behind: Behind) {
+fn pane(c: &mut Canvas, shape: &Shape, which: &Pane, front: bool, over: Over) {
     if (shape.side as f32 / shape.scale) < PLAIN_BELOW {
-        flat(c, shape, which, front, light, matches!(behind, Behind::List { .. }));
+        flat(c, shape, which, front, over.light, over.list);
     } else {
-        glass(c, shape, which, front, light, thin(behind));
+        glass(c, shape, which, front, over.light, over.thin);
     }
 }
 
-/// The icon's box alone, cut out of the canvas.
-fn cut(c: &Canvas, shape: &Shape) -> Bgra {
-    let (w, pad) = (shape.width(), shape.pad);
-    let mut data = Vec::with_capacity(shape.side * shape.side * 4);
-    for y in pad..pad + shape.side {
-        for x in pad..pad + shape.side {
+/// What the panes need to know of what is behind them.
+#[derive(Clone, Copy)]
+struct Over {
+    light: bool,
+    list: bool,
+    thin: Option<f32>,
+}
+
+/// The icon's box cut out of the canvas, with `around` more pixels on every side.
+fn cut(c: &Canvas, shape: &Shape, around: usize) -> Bgra {
+    let (w, from, side) = (shape.width(), shape.pad - around, shape.side + 2 * around);
+    let mut data = Vec::with_capacity(side * side * 4);
+    for y in from..from + side {
+        for x in from..from + side {
             let (p, a) = c.out[y * w + x];
             let whole = if a > 0.0 { p.map(|v| (v / a).round().clamp(0.0, 255.0) as u8) } else { [0; 3] };
             data.extend_from_slice(&[whole[0], whole[1], whole[2], (a * 255.0).round() as u8]);
         }
     }
-    Bgra { width: shape.side as u32, height: shape.side as u32, data }
+    Bgra { width: side as u32, height: side as u32, data }
 }
 
 /// The folder over `behind`, with `papers` in it: the icon's box alone, transparent around the folder.
 pub fn draw(shape: &Shape, behind: Behind, papers: &[Paper]) -> Bgra {
-    let (mut c, light) = canvas(shape, behind);
-    shadow(&mut c, shape, &shape.back, 0.026, 0.038);
-    pane(&mut c, shape, &shape.back, false, light, behind);
-    let papers = &papers[..papers.len().min(Shape::papers(shape.side as u32, shape.scale))];
-    for (paper, place) in papers.iter().zip(SHEETS).rev() {
-        sheet(&mut c, shape, paper, place);
-    }
-    let front = if papers.is_empty() { &shape.shut } else { &shape.open };
-    shadow(&mut c, shape, front, 0.0215, 0.026);
-    pane(&mut c, shape, front, true, light, behind);
-    cut(&c, shape)
+    let (mut c, over) = still(shape, behind, Glass::Folder);
+    moving(&mut c, shape, Glass::Folder, over, papers, 0.0);
+    cut(&c, shape, 0)
 }
 
 /// A zip file over `behind`: a case of glass with a zipper down its middle.
 pub fn draw_zip(shape: &Shape, behind: Behind) -> Bgra {
+    let (mut c, over) = still(shape, behind, Glass::Zip);
+    moving(&mut c, shape, Glass::Zip, over, &[], 0.0);
+    cut(&c, shape, 0)
+}
+
+/// The part that keeps still while the icon opens: the back of a folder, the body of a zip case.
+fn still(shape: &Shape, behind: Behind, kind: Glass) -> (Canvas, Over) {
     let (mut c, light) = canvas(shape, behind);
-    let body = Pane::new(&ZIP, shape.side, shape.pad);
-    shadow(&mut c, shape, &body, 0.026, 0.038);
-    pane(&mut c, shape, &body, true, light, behind);
-    zipper(&mut c, shape);
-    cut(&c, shape)
+    let over = Over { light, list: matches!(behind, Behind::List { .. }), thin: thin(behind) };
+    let body;
+    let (which, front) = match kind {
+        Glass::Folder => (&shape.back, false),
+        Glass::Zip => {
+            body = Pane::new(&ZIP, shape.side, shape.pad);
+            (&body, true)
+        }
+    };
+    shadow(&mut c, shape, which, 0.026, 0.038);
+    pane(&mut c, shape, which, front, over);
+    (c, over)
+}
+
+/// The part that moves, `t` of the way open: the papers and the front of a folder, the zipper of a zip case.
+fn moving(c: &mut Canvas, shape: &Shape, kind: Glass, over: Over, papers: &[Paper], t: f32) {
+    if kind == Glass::Zip {
+        zipper(c, shape, t);
+        return;
+    }
+    let papers = &papers[..papers.len().min(Shape::papers(shape.side as u32, shape.scale))];
+    // (the lip is a little ahead of the papers)
+    let lip = 1.0 - (1.0 - t).powf(1.5);
+    for (i, (paper, (aside, up, lean))) in papers.iter().zip(SHEETS).enumerate().rev() {
+        // (one sheet alone rises straight, two lean away from each other)
+        let (out, rise, turn) = match (papers.len(), i) {
+            (1, _) => FAN[1],
+            (2, 1) => FAN[2],
+            _ => FAN[i],
+        };
+        sheet(c, shape, paper, (aside + out * t, up - rise * t, lean + (turn - lean) * t), rise * t + LIP_DOWN * lip);
+    }
+    let front = shape.front(!papers.is_empty(), lip);
+    shadow(c, shape, &front, 0.0215, 0.026);
+    pane(c, shape, &front, true, over);
+}
+
+/// An icon that can be drawn at any point of its opening. What keeps still is drawn once.
+pub struct Opening {
+    shape: Arc<Shape>,
+    kind: Glass,
+    papers: Arc<Vec<Paper>>,
+    still: Canvas,
+    over: Over,
+}
+
+impl Opening {
+    pub fn new(shape: Arc<Shape>, kind: Glass, behind: Behind, papers: Arc<Vec<Paper>>) -> Opening {
+        let (still, over) = still(&shape, behind, kind);
+        Opening { shape, kind, papers, still, over }
+    }
+
+    /// Whether an icon of this size opens at all.
+    pub fn fits(side: u32, scale: f32) -> bool {
+        side as f32 / scale.max(0.5) >= OPENS_FROM
+    }
+
+    /// The icon `t` of the way open. The papers rise out of the icon's box, so the picture is larger than it: see [`Self::spread`].
+    pub fn frame(&self, t: f32) -> Bgra {
+        let mut c = self.still.clone();
+        moving(&mut c, &self.shape, self.kind, self.over, &self.papers, t.clamp(0.0, 1.0));
+        cut(&c, &self.shape, self.shape.pad)
+    }
+
+    /// How far a picture of [`Self::frame`] reaches out of the icon's box on every side, in parts of the box's side.
+    pub fn spread(frame_side: u32) -> f32 {
+        // (the side is the whole number that `pad` was made from: w = side + 2 * (side / 4 + 1))
+        let w = frame_side as usize;
+        let side = (w.saturating_sub(4) * 2 / 3..=w).find(|s| s + 2 * (s / 4 + 1) == w).unwrap_or(w * 2 / 3).max(1);
+        (w - side) as f32 / 2.0 / side as f32
+    }
 }
 
 /// A rounded rectangle laid over the icon: its middle, its half sizes and its rounding in hundredths of the box.
-fn plate(c: &mut Canvas, shape: &Shape, (mx, my): (f32, f32), (hw, hh): (f32, f32), round: f32, colour: Px, alpha: f32) {
+fn plate(c: &mut Canvas, shape: &Shape, middle: (f32, f32), half: (f32, f32), round: f32, colour: Px, alpha: f32) {
+    plate_by(c, shape, middle, half, round, colour, alpha, 0.0, |x, y| (x, y, 1.0));
+}
+
+/// The same, bent: `bend` says for a point of the icon which point of the straight plate is seen there and how much of it, `reach` how
+/// far that moves the plate at most.
+#[allow(clippy::too_many_arguments)]
+fn plate_by(c: &mut Canvas, shape: &Shape, (mx, my): (f32, f32), (hw, hh): (f32, f32), round: f32, colour: Px, alpha: f32, reach: f32, bend: impl Fn(f32, f32) -> (f32, f32, f32)) {
     let (w, unit, pad) = (shape.width(), shape.side as f32 / 100.0, shape.pad as f32);
     // (only the pixels around it: a zipper has many small teeth)
     let span = |middle: f32, half: f32| {
         let at = |v: f32| ((v * unit + pad).max(0.0) as usize).min(w);
-        at(middle - half - 1.0 / unit)..at(middle + half + 2.0 / unit)
+        at(middle - half - reach - 1.0 / unit)..at(middle + half + reach + 2.0 / unit)
     };
     for y in span(my, hh) {
         for x in span(mx, hw) {
-            let (px, py) = ((x as f32 + 0.5 - pad) / unit - mx, (y as f32 + 0.5 - pad) / unit - my);
+            let (px, py, seen) = bend((x as f32 + 0.5 - pad) / unit, (y as f32 + 0.5 - pad) / unit);
+            let (px, py) = (px - mx, py - my);
             let (dx, dy) = (px.abs() - hw + round, py.abs() - hh + round);
             let depth = round - dx.max(0.0).hypot(dy.max(0.0)) - dx.max(dy).min(0.0);
-            let cover = (depth * unit + 0.5).clamp(0.0, 1.0);
+            let cover = (depth * unit + 0.5).clamp(0.0, 1.0) * seen;
             if cover > 0.0 {
                 c.over(y * w + x, colour, cover * alpha);
             }
@@ -371,8 +490,8 @@ fn plate(c: &mut Canvas, shape: &Shape, (mx, my): (f32, f32), (hw, hh): (f32, f3
 }
 
 /// The zipper: its tape, its teeth and the gold pull. About 60 % as wide as the design's, as the owner asked. A small icon has no
-/// room for teeth and keeps a gold stripe.
-fn zipper(c: &mut Canvas, shape: &Shape) {
+/// room for teeth and keeps a gold stripe. `t` of the way open, the slider has run down and the two sides have parted above it.
+fn zipper(c: &mut Canvas, shape: &Shape, t: f32) {
     let logical = shape.side as f32 / shape.scale;
     if logical < PLAIN_BELOW {
         // (never thinner than a pixel and a half)
@@ -380,29 +499,63 @@ fn zipper(c: &mut Canvas, shape: &Shape) {
         plate(c, shape, (50.0, 50.5), (half, 38.5), 1.0, rgb(240, 156, 24), 1.0);
         return;
     }
-    plate(c, shape, (50.0, 50.5), (4.2, 38.5), 1.0, rgb(18, 32, 66), 0.74);
+    let (unit, run) = (shape.side as f32 / 100.0, ZIP_RUN * t);
+    // half the width of the opening at a height
+    let gap = |y: f32| ZIP_GAP * t * ((24.0 + run - y) / (12.0 + run)).clamp(0.0, 1.0).powf(0.85);
+    if t > 0.0 {
+        // the warm lining (the case is never looked into: it shows no contents)
+        let (w, pad) = (shape.width(), shape.pad as f32);
+        for i in 0..w * w {
+            let (x, y) = (((i % w) as f32 + 0.5 - pad) / unit, ((i / w) as f32 + 0.5 - pad) / unit);
+            let half = gap(y);
+            let cover = ((half - (x - 50.0).abs()) * unit + 0.5).clamp(0.0, 1.0) * ((y - 12.4) * unit + 0.5).clamp(0.0, 1.0);
+            if half > 0.0 && cover > 0.0 {
+                let across = ((x - 50.0) / (2.0 * ZIP_GAP) + 0.5).clamp(0.0, 1.0);
+                let deep = ((y - 12.0) / (12.0 + run)).clamp(0.0, 1.0);
+                c.over(i, mix(mix(rgb(206, 78, 74), rgb(250, 172, 66), across), rgb(150, 52, 40), deep * 0.45), cover);
+            }
+        }
+    }
+    // both halves of the tape, and a tooth of one side, where the opening has put them
+    let both = |x: f32, y: f32| match gap(y) {
+        g if g > 0.0 => {
+            let out = (x - 50.0).abs() - g;
+            (50.0 + out.max(0.0).copysign(x - 50.0), y, (out * unit + 0.5).clamp(0.0, 1.0))
+        }
+        _ => (x, y, 1.0),
+    };
+    let one = |side: f32| move |x: f32, y: f32| (x - side * gap(y), y, 1.0);
+    let reach = ZIP_GAP * t;
+    plate_by(c, shape, (50.0, 50.5), (4.2, 38.5), 1.0, rgb(18, 32, 66), 0.74, reach, both);
     for side in [-4.2, 4.2] {
-        plate(c, shape, (50.0 + side, 50.5), (0.5, 37.5), 0.5, rgb(255, 255, 255), 0.55);
+        plate_by(c, shape, (50.0 + side, 50.5), (0.5, 37.5), 0.5, rgb(255, 255, 255), 0.55, reach, one(side.signum()));
     }
     // (fewer and taller teeth on a small icon, where close ones would run into a grey line)
     let (pitch, tall) = if logical < 48.0 { (6.0, 3.0) } else { (3.6, 1.6) };
     let mut y = 14.0;
     let mut left = true;
     while y < 87.0 {
-        let x = if left { 48.6 } else { 51.4 };
-        plate(c, shape, (x, y + 0.6), (2.1, tall / 2.0 + 0.4), 0.5, rgb(29, 54, 87), 1.0);
-        plate(c, shape, (x, y), (2.1, tall / 2.0), 0.5, rgb(234, 250, 255), 1.0);
+        let (x, side) = if left { (48.6, -1.0) } else { (51.4, 1.0) };
+        plate_by(c, shape, (x, y + 0.6), (2.1, tall / 2.0 + 0.4), 0.5, rgb(29, 54, 87), 1.0, reach, one(side));
+        plate_by(c, shape, (x, y), (2.1, tall / 2.0), 0.5, rgb(234, 250, 255), 1.0, reach, one(side));
         y += pitch;
         left = !left;
     }
-    plate(c, shape, (50.0, 26.0), (6.0, 4.5), 3.0, rgb(196, 209, 234), 1.0);
-    plate(c, shape, (50.0, 35.5), (4.2, 8.5), 3.0, rgb(245, 150, 20), 1.0);
-    plate(c, shape, (50.0, 33.0), (2.4, 5.0), 2.0, rgb(255, 214, 110), 0.8);
-    plate(c, shape, (50.0, 40.0), (2.2, 2.4), 1.0, rgb(100, 57, 25), 1.0);
+    // the slider, and its pull, which swings out as it runs
+    let (sin, cos) = (16.0 * t).to_radians().sin_cos();
+    let hinge = 28.0 + run;
+    let swing = move |x: f32, y: f32| {
+        let (dx, dy) = (x - 50.0, y - hinge);
+        (50.0 + dx * cos + dy * sin, hinge + dy * cos - dx * sin, 1.0)
+    };
+    plate(c, shape, (50.0, 26.0 + run), (6.0, 4.5), 3.0, rgb(196, 209, 234), 1.0);
+    plate_by(c, shape, (50.0, 35.5 + run), (4.2, 8.5), 3.0, rgb(245, 150, 20), 1.0, 7.0 * t, swing);
+    plate_by(c, shape, (50.0, 33.0 + run), (2.4, 5.0), 2.0, rgb(255, 214, 110), 0.8, 7.0 * t, swing);
+    plate_by(c, shape, (50.0, 40.0 + run), (2.2, 2.4), 1.0, rgb(100, 57, 25), 1.0, 7.0 * t, swing);
 }
 
-/// One paper, with a white edge and a soft shadow.
-fn sheet(c: &mut Canvas, shape: &Shape, paper: &Paper, (aside, up, lean): (f32, f32, f32)) {
+/// One paper, with a white edge and a soft shadow. `free`: how much more of it looks out of the folder than at rest.
+fn sheet(c: &mut Canvas, shape: &Shape, paper: &Paper, (aside, up, lean): (f32, f32, f32), free: f32) {
     let b = &paper.picture;
     if b.width == 0 || b.height == 0 || b.data.len() < (b.width * b.height * 4) as usize {
         return;
@@ -415,7 +568,13 @@ fn sheet(c: &mut Canvas, shape: &Shape, paper: &Paper, (aside, up, lean): (f32, 
     let (zoom, look_x, look_y) = if paper.photo { ((bw / (2.0 * half_w)).min(bh / (2.0 * half_h)), 0.0, 0.0) } else { (bw.max(bh) / 21.0, 0.0, -half_h + 14.0) };
     let round = 5.0;
     let edge = (1.5f32).max(1.0 / unit);
-    for i in 0..w * w {
+    // (only the pixels the turned sheet and its shadow can reach)
+    let span = |middle: f32, half: f32| {
+        let at = |v: f32| ((v * unit + shape.pad as f32).max(0.0) as usize).min(w);
+        at(middle - half - 7.0)..at(middle + half + 7.0 + 1.0 / unit)
+    };
+    let columns = span(mid_x + aside, half_w * cos + half_h * sin.abs());
+    for i in span(mid_y + up, half_h * cos + half_w * sin.abs()).flat_map(|y| columns.clone().map(move |x| y * w + x)) {
         let (x, y) = (((i % w) as f32 + 0.5 - shape.pad as f32) / unit - mid_x - aside, ((i / w) as f32 + 0.5 - shape.pad as f32) / unit - mid_y - up);
         let (x, y) = (x * cos + y * sin, y * cos - x * sin);
         // the distance to the sheet's outline, positive inside
@@ -433,7 +592,7 @@ fn sheet(c: &mut Canvas, shape: &Shape, paper: &Paper, (aside, up, lean): (f32, 
             continue;
         }
         // (a white page is thin where the front covers it: a folder of documents would look like white card, not like glass)
-        let cover = if paper.photo { cover } else { cover * (1.0 - 0.72 * ((y + 9.0) / 9.0).clamp(0.0, 1.0)) };
+        let cover = if paper.photo { cover } else { cover * (1.0 - 0.72 * ((y + 9.0 - free) / 9.0).clamp(0.0, 1.0)) };
         c.over(i, rgb(252, 253, 255), cover);
         c.paper[i] = c.paper[i].max(cover);
         let within = if paper.photo { ((d - edge) * unit + 0.5).clamp(0.0, 1.0) } else { 1.0 };
@@ -577,7 +736,7 @@ fn glass(c: &mut Canvas, shape: &Shape, pane: &Pane, front: bool, light: bool, t
 
 #[cfg(test)]
 mod tests {
-    use super::{Behind, Glass, MAX_SIDE, Paper, Shape, draw, draw_zip, drawn_side, glass_for};
+    use super::{Behind, Glass, MAX_SIDE, Opening, Paper, Shape, draw, draw_zip, drawn_side, glass_for};
     use rf_core::desktop::geom::Rgb;
 
     fn at(b: &rf_win::thumbs::Bgra, x: u32, y: u32) -> [u8; 4] {
@@ -661,6 +820,64 @@ mod tests {
             assert_eq!(zip.data.len(), (side * side * 4) as usize);
             assert!(at(&zip, side / 2, side / 2)[3] > 80, "{side}");
             assert_ne!(zip.data, draw(&shape, Behind::List { light: false }, &[]).data, "{side}");
+        }
+    }
+
+    #[test]
+    fn an_icon_opens_from_the_picture_it_has_at_rest() {
+        let shape = std::sync::Arc::new(Shape::new(96, 1.0));
+        let behind = Behind::List { light: false };
+        let red = || Paper { picture: rf_win::thumbs::Bgra { width: 2, height: 2, data: [0, 0, 255, 255].repeat(4) }, photo: true };
+        for (kind, papers, rest) in [
+            (Glass::Folder, vec![], draw(&shape, behind, &[])),
+            (Glass::Folder, vec![red(), red(), red()], draw(&shape, behind, &[red(), red(), red()])),
+            (Glass::Zip, vec![], draw_zip(&shape, behind)),
+        ] {
+            let opening = Opening::new(shape.clone(), kind, behind, std::sync::Arc::new(papers));
+            let (shut, open) = (opening.frame(0.0), opening.frame(1.0));
+            let out = (Opening::spread(shut.width) * 96.0).round() as u32;
+            assert_eq!(shut.width, 96 + 2 * out);
+            assert!((0..96).all(|y| (0..96).all(|x| at(&rest, x, y) == at(&shut, x + out, y + out))), "{kind:?}");
+            assert_ne!(shut.data, open.data, "{kind:?}");
+            // nothing reaches the edge of the picture, where it would be cut
+            let w = open.width;
+            assert!((0..w).all(|i| at(&open, i, 0)[3] < 40 && at(&open, 0, i)[3] < 40 && at(&open, w - 1, i)[3] < 40), "{kind:?}");
+        }
+        assert!(Opening::fits(48, 1.0) && Opening::fits(96, 2.0) && !Opening::fits(48, 1.5) && !Opening::fits(24, 1.0));
+    }
+
+    /// RF_GLASS_ICON_OUT=<folder>: the frames of a folder's and a zip's opening beside each other, to look at; prints what they cost.
+    #[test]
+    #[ignore = "writes a picture to look at"]
+    fn a_picture_of_the_opening() {
+        let Some(out) = std::env::var_os("RF_GLASS_ICON_OUT") else { return };
+        let papers: Vec<Paper> = std::env::var("RF_GLASS_ICON_IN").unwrap_or_default().split(';').filter(|p| !p.is_empty())
+            .filter_map(|p| crate::glass_inside::paper_of(std::path::Path::new(p), 192)).collect();
+        let papers = std::sync::Arc::new(papers);
+        for side in [96u32, 176] {
+            let shape = super::shape(side, 1.0);
+            let cells = [0.0, 0.25, 0.5, 0.75, 1.0];
+            let w = side + 2 * (side / 4 + 1);
+            let mut sheet = image::RgbaImage::from_pixel(w * cells.len() as u32, w * 3, image::Rgba([32, 34, 40, 255]));
+            for (row, (kind, papers)) in [(Glass::Folder, papers.clone()), (Glass::Folder, Default::default()), (Glass::Zip, Default::default())].into_iter().enumerate() {
+                let start = std::time::Instant::now();
+                let opening = Opening::new(shape.clone(), kind, Behind::List { light: false }, papers);
+                let still = start.elapsed();
+                let start = std::time::Instant::now();
+                for (i, t) in cells.iter().enumerate() {
+                    let f = opening.frame(*t);
+                    for (x, y) in (0..w).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                        let p = at(&f, x, y);
+                        let a = p[3] as u32;
+                        let to = sheet.get_pixel_mut(x + i as u32 * w, y + row as u32 * w);
+                        for c in 0..3 {
+                            to.0[c] = ((p[2 - c] as u32 * a + to.0[c] as u32 * (255 - a)) / 255) as u8;
+                        }
+                    }
+                }
+                eprintln!("{side} px {kind:?}: still {still:?}, a frame {:?}", start.elapsed() / cells.len() as u32);
+            }
+            sheet.save(std::path::Path::new(&out).join(format!("opening-{side}.png"))).unwrap();
         }
     }
 

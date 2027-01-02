@@ -9198,6 +9198,11 @@ impl FolderView {
         let glass = parent
             .filter(|_| !matches!(self.location(), Location::Shell { .. }))
             .and_then(|d| self.images.update(cx, |c, cx| c.glass_picture(d, e, box_px, !p.dark, thumbs_on, cx)));
+        // (and it opens under the pointer)
+        let opened = parent.filter(|_| matches!(glass, Some(Some(_)))).and_then(|d| {
+            let id = crate::image_cache::glass_id(cx.entity_id(), (d, &*e.name));
+            self.images.update(cx, |c, cx| c.glass_opened_entry(id, d, e, box_px, !p.dark, thumbs_on, window, cx))
+        });
         let thumb = parent.filter(|_| glass.is_none()).and_then(|d| {
             self.images.update(cx, |c, cx| {
                 if real_size {
@@ -9260,7 +9265,11 @@ impl FolderView {
                 // an animated pack icon needs an element id: GPUI keeps the frame it is on in that element's state
                 let animated = im.frame_count() > 1;
                 let pic = img(im).w(fw).h(fh).flex_shrink_0().object_fit(ObjectFit::Contain).when(is_thumb && own.is_none(), |i| i.rounded(px(4.)));
-                let pic = if animated { pic.id(("anim-icon", ei as usize)).into_any_element() } else { pic.into_any_element() };
+                let pic = match opened {
+                    Some(frame) => crate::image_cache::opened_glass(frame, visual_px).into_any_element(),
+                    None if animated => pic.id(("anim-icon", ei as usize)).into_any_element(),
+                    None => pic.into_any_element(),
+                };
                 // (a small picture at its own size: the app's mark goes to the tile's corner, on the picture's own it would cover it)
                 (pic, visual_px, if own.is_some() { (visual_px, visual_px) } else { (fw, fh) })
             }
@@ -10221,6 +10230,7 @@ impl FolderView {
     fn cell_hover(&mut self, vi: usize, on: bool, sliced: bool, hover_select: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.flip_hover(vi, on, window, cx);
         self.sound_hover(vi, on, window, cx);
+        self.glass_hover(vi, on, cx);
         if !sliced {
             self.item_hover(vi, on, window, cx);
             if hover_select {
@@ -10248,6 +10258,19 @@ impl FolderView {
             }
             cx.notify();
         }
+    }
+
+    /// A HyperGlass folder or zip opens under the pointer (`glass_motion`).
+    fn glass_hover(&self, vi: usize, on: bool, cx: &mut Context<Self>) {
+        let Some(&ei) = self.visible.get(vi) else { return };
+        let e = &self.entries[ei as usize];
+        if self.grid_style == GridStyle::List || !(e.is_dir() || e.ext.eq_ignore_ascii_case("zip")) {
+            return;
+        }
+        let Some(dir) = self.parent_of(ei) else { return };
+        let view = cx.entity_id();
+        let id = crate::image_cache::glass_id(view, (dir, &*e.name));
+        self.images.update(cx, |c, cx| c.glass_hover(id, view, on, cx));
     }
 
     /// Settings › "Slide over videos": the tile under the pointer (`flip_tiles`).

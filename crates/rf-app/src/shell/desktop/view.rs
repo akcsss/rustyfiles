@@ -1347,6 +1347,30 @@ impl DesktopView {
         Some(icon.have.clone())
     }
 
+    /// The picture of a glass folder that is open or moving under the pointer (`glass_motion`), bending the same piece of the
+    /// wallpaper as the one at rest.
+    fn opened_glass(&mut self, move_id: u64, id: &ItemId, window: &Window, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let place = self.glass.get(id)?.asked.clone();
+        let scale = self.map.window_scale;
+        if !glass_icon::Opening::fits(place.side, scale) {
+            return None;
+        }
+        let papers = self.glass_inside.get(id).and_then(|g| g.papers.clone()).unwrap_or_default();
+        let wall = self.wall.as_ref().and_then(|w| w.image.clone()).filter(|w| Some(w.id) == place.wall);
+        let key = crate::image_cache::glass_id(cx.entity_id(), (place.wall.map(|w| w.0), place.colour.map(|c| (c.0, c.1, c.2)), place.at, place.side, place.inside));
+        self.images.update(cx, |c, cx| {
+            c.glass_opened(move_id, key, window, cx, move || {
+                let picture = wall.as_ref().and_then(|w| Some((w.as_bytes(0)?, w.size(0))));
+                let behind = match (picture, place.colour) {
+                    (Some((data, size)), _) => Behind::Picture { data, width: size.width.0 as u32, height: size.height.0 as u32, at: place.at },
+                    (None, Some(colour)) => Behind::Colour(colour),
+                    (None, None) => Behind::Unseen,
+                };
+                glass_icon::Opening::new(glass_icon::shape(place.side, scale), glass_icon::Glass::Folder, behind, papers)
+            })
+        })
+    }
+
     /// Reads the folders this frame was the first to ask for, one after the other on one worker, and forgets the ones that are gone.
     fn look_inside(&mut self, cx: &mut Context<Self>) {
         let now = self.halo_frame;
@@ -1558,6 +1582,10 @@ impl DesktopView {
 
         let glass = self.glass_for(it, (bounds.rect.left + icon_x as i32, bounds.rect.top + icon_y as i32), frame, cx);
         let waits_for_glass = matches!(glass, Some(None));
+        // (and it opens under the pointer; not its copy that is being dragged)
+        let move_id = crate::image_cache::glass_id(cx.entity_id(), &it.id);
+        let is_glass = matches!(glass, Some(Some(_))) && !ghost;
+        let opened = if is_glass { self.opened_glass(move_id, &it.id, window, cx) } else { None };
         let image = match glass {
             Some(image) => image,
             None => self.icon_for(it, frame, cx),
@@ -1580,6 +1608,7 @@ impl DesktopView {
             });
         }
         let visual: AnyElement = match image {
+            Some(_) if let Some(frame) = opened => crate::image_cache::opened_glass(frame, px(icon_l)).into_any_element(),
             Some(im) => img(im).size(px(icon_l)).object_fit(ObjectFit::Contain).into_any_element(),
             // (a moment without a picture, not a stand-in that flashes)
             None if waits_for_glass => div().size(px(icon_l)).into_any_element(),
@@ -1718,6 +1747,12 @@ impl DesktopView {
             el = el
                 .when(nlines > label::NORMAL_LINES, |d| d.block_mouse_except_scroll())
                 // (the hand says that one click opens it, as in the file list: issue 5013)
+                .when(is_glass, |d| {
+                    d.on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                        let view = cx.entity_id();
+                        this.images.update(cx, |c, cx| c.glass_hover(move_id, view, *on, cx));
+                    }))
+                })
                 .when(super::input::opens_on_single_click(cx.global::<crate::settings::Settings>().single_click, it.is_dir), |d| d.cursor_pointer())
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_tile_down(&id1, ev, window, cx)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_tile_right(&id2, window, cx)));

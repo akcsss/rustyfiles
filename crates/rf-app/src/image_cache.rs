@@ -13,6 +13,7 @@ use rf_core::Entry;
 use rf_core::previewpane::PictureSource;
 
 use crate::glass_icon::{self, Glass};
+use crate::glass_motion::{self, Motion};
 use rf_win::thumbs::{Bgra, Kind, Request, Response, ThumbPool, folder_has_own_icon, has_unique_icon};
 
 enum Slot {
@@ -50,7 +51,68 @@ struct GlassJob {
     folder: Option<PathBuf>,
 }
 
+/// Workers that draw the pictures of one opening: it has to keep up with the eye, unlike [`GLASS_WORKERS`].
+const OPENING_WORKERS: usize = 4;
+/// Openings kept with their pictures, so that going over the same icons again draws nothing.
+const OPENINGS: usize = 8;
+
+/// A glass icon that opened under the pointer.
+struct GlassMove {
+    view: EntityId,
+    /// What its pictures were drawn for; 0 = not drawn yet.
+    place: u64,
+    motion: Motion,
+    frames: [Option<Arc<RenderImage>>; glass_motion::STEPS],
+    /// The workers that draw them stop when this is set.
+    drawing: Option<Arc<std::sync::atomic::AtomicBool>>,
+    used: u64,
+}
+
+impl GlassMove {
+    /// How many pictures are ready in a row.
+    fn ready(&self) -> usize {
+        self.frames.iter().take_while(|f| f.is_some()).count()
+    }
+
+    fn stop(&mut self) {
+        if let Some(stop) = self.drawing.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for GlassMove {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Names an item of a view for [`ImageCache::glass_hover`].
+pub(crate) fn glass_id(view: EntityId, item: impl Hash) -> u64 {
+    key_of(&[&"glass-move", &view, &item])
+}
+
+/// A picture of an opening over the box of `side` the icon has at rest: the papers rise out of it.
+pub(crate) fn opened_glass(frame: Arc<RenderImage>, side: Pixels) -> Div {
+    let out = glass_icon::Opening::spread(frame.size(0).width.0 as u32);
+    div()
+        .relative()
+        .size(side)
+        .flex_shrink_0()
+        .child(img(frame).absolute().left(-side * out).top(-side * out).size(side * (1. + 2. * out)).object_fit(ObjectFit::Fill))
+}
+
 impl GlassJob {
+    /// The same picture, to be drawn on its way open. On a worker.
+    fn opening(self) -> glass_icon::Opening {
+        let mut papers = Vec::new();
+        #[cfg(windows)]
+        if let Some(folder) = &self.folder {
+            papers = crate::glass_inside::look(folder, false, glass_icon::Shape::papers(self.side, self.scale), self.side).unwrap_or_default();
+        }
+        glass_icon::Opening::new(glass_icon::shape(self.side, self.scale), self.kind, glass_icon::Behind::List { light: self.light }, Arc::new(papers))
+    }
+
     /// On a worker. `None`: the folder has nothing to show, so its items keep the shared empty picture.
     fn draw(self) -> Option<Bgra> {
         let shape = glass_icon::shape(self.side, self.scale);
@@ -142,6 +204,8 @@ pub struct ImageCache {
     /// Glass pictures to draw, the newest last (it is taken first: it is what is on screen now), and how many are being drawn.
     glass_queue: Vec<GlassJob>,
     glass_busy: usize,
+    /// The glass icons that opened under the pointer last, by the view and the item.
+    glass_moves: HashMap<u64, GlassMove>,
     _task: Task<()>,
     _settings_sub: Subscription,
 }
@@ -628,6 +692,7 @@ impl ImageCache {
             folder_empty: HashMap::new(),
             glass_queue: Vec::new(),
             glass_busy: 0,
+            glass_moves: HashMap::new(),
             _task: task,
             _settings_sub: sub,
         }
@@ -724,6 +789,21 @@ impl ImageCache {
     /// be looked into, to show what is in it. `None`: this item keeps its usual icon (also with the setting off). `Some(None)`: its
     /// glass is being drawn. `dir` must be a folder on a disk or a server, not a virtual one.
     pub fn glass_picture(&mut self, dir: &Path, e: &Entry, px: u32, light: bool, papers: bool, cx: &mut Context<Self>) -> Option<Option<Arc<RenderImage>>> {
+        let (shared, inside) = self.glass_jobs(dir, e, px, light, papers, cx)?;
+        let mut picture = inside.and_then(|job| self.glass_slot(job));
+        // (the shared empty one stands in until the papers have come, and stays if there are none)
+        if picture.is_none() {
+            picture = self.glass_slot(shared);
+        }
+        self.draw_glass(cx);
+        self.evict_over_budget();
+        self.release_evicted(cx);
+        Some(picture)
+    }
+
+    /// What is drawn for [`Self::glass_picture`]: the picture all empty folders (or zips) share, and the one of a folder that is
+    /// looked into.
+    fn glass_jobs(&mut self, dir: &Path, e: &Entry, px: u32, light: bool, papers: bool, cx: &mut Context<Self>) -> Option<(GlassJob, Option<GlassJob>)> {
         let (on, empty_theme) = cx.try_global::<crate::settings::Settings>().map_or((false, false), |s| (s.hyperglass_icons, s.theme_empty_folder_icon));
         let is_dir = e.is_dir();
         // (inside an archive there is no folder on a disk behind an entry)
@@ -752,24 +832,128 @@ impl ImageCache {
             && !rf_win::ftp::is_remote(dir)
             && !dir.to_string_lossy().starts_with(r"\\")
             && glass_icon::Shape::papers(side, scale) > 0;
-        let mut picture = None;
-        if look {
+        let inside = look.then(|| {
             let key = glass_key(kind, side, scale, light, Some((path.as_path(), e.modified_ms, picture_generation(dir, &e.name))));
-            picture = self.glass_slot(key, || GlassJob { key, kind, side, scale, light, folder: Some(path.clone()) });
+            GlassJob { key, kind, side, scale, light, folder: Some(path) }
+        });
+        let key = glass_key(kind, side, scale, light, None);
+        Some((GlassJob { key, kind, side, scale, light, folder: None }, inside))
+    }
+
+    /// The pointer came over the item `id` ([`glass_id`]) of `view`, or left it. Whether its icon is glass is found out when it is
+    /// drawn.
+    pub fn glass_hover(&mut self, id: u64, view: EntityId, on: bool, cx: &mut Context<Self>) {
+        let wanted = on && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.hyperglass_icons) && crate::settings::animations();
+        // (an item that was scrolled away under the pointer never says that the pointer has left)
+        for (other, m) in &mut self.glass_moves {
+            if (*other == id || wanted) && m.view == view && m.motion.open && !(wanted && *other == id) {
+                m.motion.open = false;
+                m.stop();
+                cx.notify();
+            }
         }
-        // (the shared empty one stands in until the papers have come, and stays if there are none)
-        if picture.is_none() {
-            let key = glass_key(kind, side, scale, light, None);
-            picture = self.glass_slot(key, || GlassJob { key, kind, side, scale, light, folder: None });
+        if !wanted {
+            return;
         }
-        self.draw_glass(cx);
-        self.evict_over_budget();
+        self.tick += 1;
+        let tick = self.tick;
+        let m = self.glass_moves.entry(id).or_insert_with(|| GlassMove { view, place: 0, motion: Motion::default(), frames: Default::default(), drawing: None, used: 0 });
+        m.motion.open = true;
+        m.used = tick;
+        while self.glass_moves.len() > OPENINGS
+            && let Some(oldest) = self.glass_moves.iter().filter(|(k, _)| **k != id).min_by_key(|(_, m)| m.used).map(|(k, _)| *k)
+            && let Some(mut gone) = self.glass_moves.remove(&oldest)
+        {
+            self.evicted.extend(gone.frames.iter_mut().filter_map(Option::take));
+        }
         self.release_evicted(cx);
-        Some(picture)
+        cx.notify();
+    }
+
+    /// The picture of the item `id` while it is open or moving, `None` at rest. Called while the item is drawn. `place`: everything its
+    /// pictures depend on, `opening`: makes them, on a worker.
+    pub fn glass_opened(&mut self, id: u64, place: u64, window: &Window, cx: &mut Context<Self>, opening: impl FnOnce() -> glass_icon::Opening + Send + 'static) -> Option<Arc<RenderImage>> {
+        let m = self.glass_moves.get_mut(&id)?;
+        if m.place != place {
+            m.stop();
+            self.evicted.extend(m.frames.iter_mut().filter_map(Option::take));
+            m.motion = Motion::new(m.motion.open);
+            m.place = place;
+        }
+        if m.motion.open && m.drawing.is_none() && m.ready() < glass_motion::STEPS {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            m.drawing = Some(stop.clone());
+            let wanted: Vec<usize> = (0..glass_motion::STEPS).filter(|i| m.frames[*i].is_none()).collect();
+            Self::draw_opening(id, wanted, stop, opening, cx);
+        }
+        let (shown, moving) = m.motion.step(m.ready(), std::time::Instant::now());
+        if moving {
+            window.request_animation_frame();
+        }
+        let picture = shown.checked_sub(1).and_then(|i| m.frames[i].clone());
+        self.release_evicted(cx);
+        picture
+    }
+
+    /// Draws the `wanted` pictures of an opening, a few at a time, the first ones first.
+    fn draw_opening(id: u64, wanted: Vec<usize>, stop: Arc<std::sync::atomic::AtomicBool>, opening: impl FnOnce() -> glass_icon::Opening + Send + 'static, cx: &mut Context<Self>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        cx.spawn(async move |this, cx| {
+            let opening = Arc::new(cx.background_spawn(async move { opening() }).await);
+            let (wanted, next) = (Arc::new(wanted), Arc::new(AtomicUsize::new(0)));
+            let (tx, mut rx) = mpsc::unbounded();
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, OPENING_WORKERS);
+            for _ in 0..workers {
+                let (opening, wanted, next, stop, tx) = (opening.clone(), wanted.clone(), next.clone(), stop.clone(), tx.clone());
+                cx.background_spawn(async move {
+                    while !stop.load(Ordering::Relaxed)
+                        && let Some(i) = wanted.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let b = opening.frame((i + 1) as f32 / glass_motion::STEPS as f32);
+                        let _ = tx.unbounded_send((*i, render_pixels(b.width, b.height, b.data)));
+                    }
+                })
+                .detach();
+            }
+            drop(tx);
+            while let Some((i, picture)) = rx.next().await {
+                let here = this.update(cx, |c, cx| {
+                    // (forgotten, or drawn anew for another place, in the meantime)
+                    if let Some(m) = c.glass_moves.get_mut(&id).filter(|_| !stop.load(Ordering::Relaxed)) {
+                        m.frames[i] = picture;
+                        cx.notify();
+                    }
+                });
+                if here.is_err() {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |c, _| {
+                if let Some(m) = c.glass_moves.get_mut(&id).filter(|m| m.drawing.as_ref().is_some_and(|d| Arc::ptr_eq(d, &stop))) {
+                    m.drawing = None;
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// [`Self::glass_opened`] for an item of a file list, with the arguments of [`Self::glass_picture`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn glass_opened_entry(&mut self, id: u64, dir: &Path, e: &Entry, px: u32, light: bool, papers: bool, window: &Window, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        if !self.glass_moves.contains_key(&id) {
+            return None;
+        }
+        let (shared, inside) = self.glass_jobs(dir, e, px, light, papers, cx)?;
+        let job = inside.unwrap_or(shared);
+        if !glass_icon::Opening::fits(job.side, job.scale) {
+            return None;
+        }
+        self.glass_opened(id, job.key, window, cx, move || job.opening())
     }
 
     /// `lookup` for a glass picture: charged to the thumbnail budget, drawn by our own workers.
-    fn glass_slot(&mut self, key: u64, job: impl FnOnce() -> GlassJob) -> Option<Arc<RenderImage>> {
+    fn glass_slot(&mut self, job: GlassJob) -> Option<Arc<RenderImage>> {
+        let key = job.key;
         self.tick += 1;
         let tick = self.tick;
         match self.thumb_use.get_mut(&key) {
@@ -784,7 +968,7 @@ impl ImageCache {
             Some(_) => None,
             None => {
                 self.map.insert(key, Slot::Pending);
-                self.glass_queue.push(job());
+                self.glass_queue.push(job);
                 if self.glass_queue.len() > GLASS_QUEUE {
                     // (asked for again if it is still on screen)
                     let old = self.glass_queue.remove(0);
