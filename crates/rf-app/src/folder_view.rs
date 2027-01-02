@@ -3011,6 +3011,8 @@ pub struct FolderView {
     /// it, not by its path, so that a folder that is on Home twice (a drive and its recent entry) lights up, and is scrolled to, once.
     /// Only the keys set it (a click clears it: the path alone says what was clicked).
     home_tile: Option<(u8, usize)>,
+    /// What is selected on Home (`home_selected`) is one of its recent items, not a tile.
+    home_recent_picked: bool,
     /// Home's scrolling page, tracked so that the scrollbar can show and follow where it is, and so that an arrow key can bring the
     /// selected tile into view.
     home_scroll: ScrollHandle,
@@ -3622,6 +3624,7 @@ impl FolderView {
             home_groups: Vec::new(),
             home_at: None,
             home_tile: None,
+            home_recent_picked: false,
             home_scroll: ScrollHandle::new(),
             home_reveal: None,
             home_tile_h: 0.,
@@ -5549,7 +5552,8 @@ impl FolderView {
         // (Home's recent item, with rustyfiles' menu on it; and a selection left over where the rows are gone is read with `get`,
         // not by index)
         if let Some(p) = self.home_target() {
-            return p.is_dir();
+            // (told by the list: asking a share that is away would hold the window)
+            return self.home_groups.iter().filter(|g| g.kind == 5).flat_map(|g| &g.items).any(|(q, is_dir)| *q == p && *is_dir);
         }
         self.selected.len() == 1 && self.selected.iter().all(|&i| self.entries.get(i as usize).is_some_and(|e| e.is_dir()))
     }
@@ -5629,10 +5633,11 @@ impl FolderView {
     }
 
     /// Settings › "rustyfiles' menu on Recent items" (issue 594): on Home, the recent item a click or a right click selected stands
-    /// for the selection, so that the menu's commands (open, delete, copy, cut, properties, Windows' own) act on it. (Not "only with
+    /// for the selection, so that the menu's commands (open, delete, copy, cut, properties, Windows' own) act on it. A pinned folder
+    /// or a drive that is selected on Home never does: a Delete would have taken the folder itself. (Not "only with
     /// nothing selected": Home has no rows of its own, so a selection there is one left over from the folder before.)
     pub(crate) fn home_target(&self) -> Option<PathBuf> {
-        if !matches!(self.location(), Location::Home) || !crate::settings::home_recent_own_menu() {
+        if !matches!(self.location(), Location::Home) || !self.home_recent_picked || !crate::settings::home_recent_own_menu() {
             return None;
         }
         self.home_selected.clone()
@@ -11883,6 +11888,7 @@ impl FolderView {
         if matches!(self.location(), Location::Home) && Path::new(&name).is_absolute() {
             self.home_tile = None;
             self.home_selected = Some(PathBuf::from(name));
+            self.home_recent_picked = false;
             return;
         }
         self.reselect = Some(name);
@@ -14844,6 +14850,7 @@ impl FolderView {
         self.home_tile = None;
         if !self.picking && !single && ev.click_count() < 2 {
             self.home_selected = Some(path);
+            self.home_recent_picked = false;
             cx.notify();
             return;
         }
@@ -14880,6 +14887,7 @@ impl FolderView {
     fn home_select(&mut self, at: (usize, usize), cx: &mut Context<Self>) {
         self.home_at = Some(at);
         self.home_tile = self.home_groups.get(at.0).map(|g| (g.kind, at.1));
+        self.home_recent_picked = self.home_tile.is_some_and(|(kind, _)| kind == 5);
         self.home_selected = self.home_groups.get(at.0).and_then(|g| g.items.get(at.1)).map(|(p, _)| p.clone());
         let first = self.home_groups.iter().position(|g| !g.items.is_empty());
         self.home_reveal = Some(first == Some(at.0) && at.1 < self.home_groups[at.0].cols.max(1));
@@ -15630,10 +15638,12 @@ impl FolderView {
                                     if this.recent_selected.remove(&target) {
                                         if this.home_selected.as_deref() == Some(target.as_path()) {
                                             this.home_selected = this.recent_selected.iter().next().cloned();
+                                            this.home_recent_picked = true;
                                         }
                                     } else {
                                         this.recent_selected.insert(target.clone());
                                         this.home_selected = Some(target.clone());
+                                        this.home_recent_picked = true;
                                     }
                                     cx.notify();
                                 })
@@ -15695,6 +15705,7 @@ impl FolderView {
                             cx.stop_propagation();
                             this.home_selected = Some(target.clone());
                             this.home_tile = None;
+                            this.home_recent_picked = true;
                             cx.notify();
                             // Settings › "rustyfiles' menu on Recent items" (issue 594): its own menu, as on any item of a folder
                             if crate::settings::home_recent_own_menu() {
@@ -15768,6 +15779,7 @@ impl FolderView {
                         if !this.picking && !single && ev.click_count() < 2 {
                             this.home_selected = Some(target.clone());
                             this.home_tile = None;
+                            this.home_recent_picked = true;
                             cx.notify();
                             return;
                         }

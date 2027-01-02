@@ -1010,7 +1010,8 @@ pub struct MenuPrefs {
     /// Shift+right-click opens Windows' classic menu, as it did until issue 833 (off: rustyfiles' menu with every command, which the
     /// settings and tips had promised).
     pub shift_classic: bool,
-    /// A right click on Home's recent items opens rustyfiles' own menu, as on any file, instead of Windows' (issue 594).
+    /// A right click on Home's recent items opens rustyfiles' own menu, as on any file, instead of Windows' (issue 594). On since
+    /// 2027-01-02 (the owner: it looked as if our menu did not open there); off brings Windows' menu back.
     pub home_recent_own_menu: bool,
     /// An item's menu is built in the background once the pointer rests on it, so that a right click on it opens at once (the
     /// shell's handlers then run for items never right-clicked too).
@@ -1073,7 +1074,7 @@ impl Default for MenuPrefs {
             always_classic: false,
             classic_style: false,
             shift_classic: false,
-            home_recent_own_menu: false,
+            home_recent_own_menu: true,
             prepare_on_hover: false,
             open: true,
             open_plain_icon: false,
@@ -3944,7 +3945,7 @@ pub fn backdrop_kind() -> BackdropPref {
         _ => BackdropPref::Mica,
     }
 }
-pub static HOME_RECENT_OWN_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static HOME_RECENT_OWN_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub static WINDOWS_PLACEHOLDER_ICONS: AtomicU8 = AtomicU8::new(0);
 pub static SOLID_CLEARTYPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static EXPLORER_METRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
