@@ -20,6 +20,8 @@ pub struct RowIcons {
     previews: bool,
     windows: PlaceholderIconsPref,
     dark: bool,
+    /// Folders and zips may be drawn as HyperGlass (when the setting asks for it).
+    glass: bool,
     /// The square the icons are drawn in (see [`row_icon_side`]).
     pub side: Pixels,
 }
@@ -54,7 +56,13 @@ mod row_icon_tests {
 impl RowIcons {
     pub fn new(settings: &Settings, dark: bool, row_h: Pixels) -> Self {
         // (only a folder's row shows what is in it; a file's is its icon either way)
-        Self { previews: settings.thumbnails_for(true), windows: settings.windows_placeholder_icons, dark, side: row_icon_side(row_h) }
+        Self { previews: settings.thumbnails_for(true), windows: settings.windows_placeholder_icons, dark, glass: true, side: row_icon_side(row_h) }
+    }
+
+    /// For a listing of a virtual folder (This PC, a phone): its items keep their own icons.
+    pub fn no_glass_if(mut self, virtual_folder: bool) -> Self {
+        self.glass &= !virtual_folder;
+        self
     }
 
     fn fallback(&self, is_dir: bool, classify: impl FnOnce() -> Category) -> Option<Category> {
@@ -74,6 +82,15 @@ impl RowIcons {
             return loading_icon(self.side, self.dark, Some(category(e)));
         };
         images.update(cx, |cache, cx| {
+            if self.glass
+                && let Some(made) = cache.glass_picture(dir, e, crate::image_cache::ui_px(f32::from(self.side) as u32), !self.dark, self.previews, cx)
+            {
+                return match made {
+                    Some(im) => img(im).size(self.side).flex_shrink_0().into_any_element(),
+                    // (a moment of nothing, not a yellow folder that turns to glass)
+                    None => gpui::div().size(self.side).flex_shrink_0().into_any_element(),
+                };
+            }
             // Classifying a .ts file can start a video probe. Only a visible fallback needs it.
             let Some(im) = cache.row_picture(dir, e, f32::from(self.side) as u32, self.previews, cx) else {
                 let fallback = self.fallback(e.is_dir(), || cache.entry_category(dir, e, cx));

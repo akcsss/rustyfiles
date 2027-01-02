@@ -11,6 +11,8 @@ use futures::channel::mpsc;
 use gpui::*;
 use rf_core::Entry;
 use rf_core::previewpane::PictureSource;
+
+use crate::glass_icon::{self, Glass};
 use rf_win::thumbs::{Bgra, Kind, Request, Response, ThumbPool, folder_has_own_icon, has_unique_icon};
 
 enum Slot {
@@ -30,6 +32,48 @@ impl Slot {
             _ => None,
         }
     }
+}
+
+/// Glass pictures drawn at once: enough to fill a page soon, few enough to leave the PC to its user.
+const GLASS_WORKERS: usize = 2;
+/// Glass pictures that wait to be drawn: a long scroll leaves more behind than anyone will look at.
+const GLASS_QUEUE: usize = 256;
+
+/// A glass picture of a file list (`glass_icon`) that waits for its worker.
+struct GlassJob {
+    key: u64,
+    kind: Glass,
+    side: u32,
+    scale: f32,
+    light: bool,
+    /// The folder to look into for papers (`None`: the empty folder or the zip case, which all such items share).
+    folder: Option<PathBuf>,
+}
+
+impl GlassJob {
+    /// On a worker. `None`: the folder has nothing to show, so its items keep the shared empty picture.
+    fn draw(self) -> Option<Bgra> {
+        let shape = glass_icon::shape(self.side, self.scale);
+        let behind = glass_icon::Behind::List { light: self.light };
+        match self.folder {
+            #[cfg(windows)]
+            Some(folder) => {
+                let count = glass_icon::Shape::papers(self.side, self.scale);
+                let papers = crate::glass_inside::look(&folder, false, count, self.side)?;
+                (!papers.is_empty()).then(|| glass_icon::draw(&shape, behind, &papers))
+            }
+            _ => Some(match self.kind {
+                Glass::Folder => glass_icon::draw(&shape, behind, &[]),
+                Glass::Zip => glass_icon::draw_zip(&shape, behind),
+            }),
+        }
+    }
+}
+
+/// The cache key of a glass picture. `papers`: the folder whose files look out of it, with its time and F5 count; without them one
+/// picture serves every empty folder (or zip) of that size and theme.
+fn glass_key(kind: Glass, side: u32, scale: f32, light: bool, papers: Option<(&Path, i64, u32)>) -> u64 {
+    key_of(&[&"glass", &kind, &side, &((scale * 100.0).round() as u32), &light, &papers])
 }
 
 /// How long a failed preview picture rests before it may be asked for again. The rest keeps a picture that truly
@@ -95,6 +139,9 @@ pub struct ImageCache {
     type_icons: HashMap<u64, u64>,
     /// Off-UI-thread emptiness probe cache for `theme_empty_folder_icon` (issue 3583): `None` while in-flight, `Some(empty)` once read.
     folder_empty: HashMap<u64, Option<bool>>,
+    /// Glass pictures to draw, the newest last (it is taken first: it is what is on screen now), and how many are being drawn.
+    glass_queue: Vec<GlassJob>,
+    glass_busy: usize,
     _task: Task<()>,
     _settings_sub: Subscription,
 }
@@ -579,6 +626,8 @@ impl ImageCache {
             sharp,
             type_icons: HashMap::new(),
             folder_empty: HashMap::new(),
+            glass_queue: Vec::new(),
+            glass_busy: 0,
             _task: task,
             _settings_sub: sub,
         }
@@ -669,6 +718,121 @@ impl ImageCache {
                 None
             }
         }
+    }
+
+    /// HyperGlass for a folder or a zip of a file list, `px` physical pixels big, on a `light` or a dark theme; `papers`: a folder may
+    /// be looked into, to show what is in it. `None`: this item keeps its usual icon (also with the setting off). `Some(None)`: its
+    /// glass is being drawn. `dir` must be a folder on a disk or a server, not a virtual one.
+    pub fn glass_picture(&mut self, dir: &Path, e: &Entry, px: u32, light: bool, papers: bool, cx: &mut Context<Self>) -> Option<Option<Arc<RenderImage>>> {
+        let (on, empty_theme) = cx.try_global::<crate::settings::Settings>().map_or((false, false), |s| (s.hyperglass_icons, s.theme_empty_folder_icon));
+        let is_dir = e.is_dir();
+        // (inside an archive there is no folder on a disk behind an entry)
+        if !on || !(is_dir || e.ext.eq_ignore_ascii_case("zip")) || crate::nav_touch::may_hold_archive(dir) {
+            return None;
+        }
+        let theme = if is_dir {
+            crate::themes::folder_icon_file(false).is_some() || (empty_theme && crate::themes::has_empty_folder_icon())
+        } else {
+            crate::themes::icon_file(false, "zip", false).is_some()
+        };
+        let pack = matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop) && !crate::settings::icon_theme_pack().is_empty();
+        let path = e.path_in(dir);
+        // (Downloads, Pictures and the like are recognised by their picture; `plain_folder` reads a `desktop.ini` on a worker)
+        let own = is_dir
+            && !theme
+            && !pack
+            && (!crate::icon_theme::special_folder_names(&path).is_empty() || !self.plain_folder(&path, e.modified_ms, e.attrs, cx));
+        let kind = glass_icon::glass_for(is_dir, &e.ext, theme, pack, own)?;
+        let (side, scale) = glass_icon::drawn_side(px, UI_SCALE.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0);
+        // (no papers from a server or a share; `glass_inside` also leaves out mapped drives and online-only folders)
+        let look = cfg!(windows)
+            && papers
+            && kind == Glass::Folder
+            && !e.is_cloud_placeholder()
+            && !rf_win::ftp::is_remote(dir)
+            && !dir.to_string_lossy().starts_with(r"\\")
+            && glass_icon::Shape::papers(side, scale) > 0;
+        let mut picture = None;
+        if look {
+            let key = glass_key(kind, side, scale, light, Some((path.as_path(), e.modified_ms, picture_generation(dir, &e.name))));
+            picture = self.glass_slot(key, || GlassJob { key, kind, side, scale, light, folder: Some(path.clone()) });
+        }
+        // (the shared empty one stands in until the papers have come, and stays if there are none)
+        if picture.is_none() {
+            let key = glass_key(kind, side, scale, light, None);
+            picture = self.glass_slot(key, || GlassJob { key, kind, side, scale, light, folder: None });
+        }
+        self.draw_glass(cx);
+        self.evict_over_budget();
+        self.release_evicted(cx);
+        Some(picture)
+    }
+
+    /// `lookup` for a glass picture: charged to the thumbnail budget, drawn by our own workers.
+    fn glass_slot(&mut self, key: u64, job: impl FnOnce() -> GlassJob) -> Option<Arc<RenderImage>> {
+        self.tick += 1;
+        let tick = self.tick;
+        match self.thumb_use.get_mut(&key) {
+            Some(u) => u.0 = tick,
+            None => {
+                self.thumb_use.insert(key, (tick, 0));
+                self.thumb_cost += cost(0);
+            }
+        }
+        match self.map.get(&key) {
+            Some(Slot::Ready(img, _)) => Some(img.clone()),
+            Some(_) => None,
+            None => {
+                self.map.insert(key, Slot::Pending);
+                self.glass_queue.push(job());
+                if self.glass_queue.len() > GLASS_QUEUE {
+                    // (asked for again if it is still on screen)
+                    let old = self.glass_queue.remove(0);
+                    self.map.remove(&old.key);
+                    forget_pending(&mut self.thumb_use, &mut self.thumb_cost, old.key);
+                }
+                None
+            }
+        }
+    }
+
+    fn draw_glass(&mut self, cx: &mut Context<Self>) {
+        while self.glass_busy < GLASS_WORKERS
+            && let Some(job) = self.glass_queue.pop()
+        {
+            self.glass_busy += 1;
+            let key = job.key;
+            let work = cx.background_spawn(async move { job.draw() });
+            cx.spawn(async move |this, cx| {
+                let drawn = work.await;
+                let _ = this.update(cx, |c, cx| c.glass_drawn(key, drawn, cx));
+            })
+            .detach();
+        }
+    }
+
+    fn glass_drawn(&mut self, key: u64, drawn: Option<Bgra>, cx: &mut Context<Self>) {
+        self.glass_busy -= 1;
+        // (evicted or cancelled while it was being drawn: nobody wants it any more)
+        if matches!(self.map.get(&key), Some(Slot::Pending)) {
+            let bytes = drawn.as_ref().map_or(0, |b| b.data.len());
+            let slot = match drawn.and_then(|b| render_pixels(b.width, b.height, b.data)) {
+                Some(img) => {
+                    if let Some(u) = self.thumb_use.get_mut(&key) {
+                        self.thumb_cost = self.thumb_cost - cost(u.1) + cost(bytes);
+                        u.1 = bytes;
+                        self.thumb_ready += 1;
+                    }
+                    Slot::Ready(img, None)
+                }
+                None => Slot::Failed,
+            };
+            self.map.insert(key, slot);
+            self.evict_over_budget();
+            self.release_evicted(cx);
+            cx.notify();
+        }
+        self.draw_glass(cx);
     }
 
     /// The icon all files of a type share. After a default app changed, the icon of before stays until the new one is made, so the
@@ -1557,6 +1721,7 @@ impl ImageCache {
 
     pub fn cancel_pending(&mut self) {
         self.pool.clear();
+        self.glass_queue.clear();
         let map = &mut self.map;
         map.retain(|_, s| !matches!(s, Slot::Pending));
         let mut freed = 0;
@@ -1914,6 +2079,19 @@ mod tests {
     }
 
     /// A picture asked for and dropped leaves nothing charged behind; one that holds pixels gives back what it cost.
+    #[test]
+    fn empty_glass_folders_share_a_picture_and_full_ones_do_not() {
+        use super::{Glass, glass_key};
+        let key = |papers| glass_key(Glass::Folder, 96, 1.0, false, papers);
+        let (a, b) = (Path::new(r"C:\a"), Path::new(r"C:\b"));
+        assert_eq!(key(None), key(None));
+        assert_ne!(key(Some((a, 1, 0))), key(Some((b, 1, 0))));
+        assert_ne!(key(Some((a, 1, 0))), key(Some((a, 2, 0))));
+        assert_ne!(key(Some((a, 1, 0))), key(None));
+        assert_ne!(key(None), glass_key(Glass::Zip, 96, 1.0, false, None));
+        assert_ne!(key(None), glass_key(Glass::Folder, 96, 1.0, true, None));
+    }
+
     #[test]
     fn a_dropped_picture_takes_back_its_charge() {
         let mut thumb_use: HashMap<u64, (u64, usize)> = HashMap::new();

@@ -30,8 +30,8 @@ use rf_core::entry::{Entry, EntryKind};
 
 use super::args::PreviewArgs;
 use super::drop::{self, Accepts, DropAction, Over, Where};use super::geometry::Mapping;
-use super::glass_icon::{self, Behind};
-use super::glass_inside;
+use crate::glass_icon::{self, Behind};
+use crate::glass_inside;
 use super::label;
 use super::label_halo;
 use super::label_shadow::{self, Area, LightGrid, Shadow};

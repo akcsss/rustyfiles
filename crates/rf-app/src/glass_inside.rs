@@ -65,7 +65,7 @@ fn shows_itself(p: &Path) -> bool {
     rf_win::fileactions::is_image(p) || p.extension().is_some_and(|e| FILMS.iter().any(|f| e.eq_ignore_ascii_case(f)))
 }
 
-pub(super) fn paper_of(path: &Path, px: u32) -> Option<Paper> {
+pub(crate) fn paper_of(path: &Path, px: u32) -> Option<Paper> {
     let own = if shows_itself(path) { Kind::Thumbnail } else { Kind::ThumbnailOnly };
     // (a folder's own picture would be a folder with papers again)
     if !path.is_dir()

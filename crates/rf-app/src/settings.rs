@@ -314,6 +314,10 @@ pub fn effective_dock_font(s: &Settings) -> Option<String> {
 /// would otherwise make the first folder render parse every SVG on the UI thread.
 pub fn prewarm_icon_pack(cx: &mut App) {
     let s = cx.global::<Settings>();
+    // (a glass folder of a list asks whether it is a known folder)
+    if s.hyperglass_icons {
+        crate::icon_theme::prewarm_known_folders();
+    }
     if s.icon_theme != IconThemePref::Freedesktop || s.icon_theme_pack.is_empty() {
         return;
     }

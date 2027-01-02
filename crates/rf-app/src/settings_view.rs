@@ -5267,7 +5267,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::Folder,
             t!("HyperGlass simgeler"),
-            Some(t!("rustyfiles masaüstündeki klasörler, arkalarındaki duvar kâğıdını büken cam klasörlere dönüşür. Kendi simgesi olan klasörler değişmez; bir simge paketi ya da temanın klasör resmi seçiliyse o kullanılır.")),
+            Some(t!("Masaüstünde ve dosya listelerinde klasörler cam klasörlere, listelerde zip dosyaları da fermuarlı cam çantalara dönüşür. Masaüstünde cam, arkasındaki duvar kâğıdını büker. Kendi simgesi olan klasörler ve listelerde İndirilenler gibi özel klasörler değişmez; bir simge paketi ya da temanın resmi seçiliyse o kullanılır.")),
             sw("hyperglass-icons", p, s.hyperglass_icons, |s, v| s.hyperglass_icons = v),
         )),
         // Look and feel › Glass and transparency (design 1.2.2, M15): where glass is, then the window's and the menus' materials,

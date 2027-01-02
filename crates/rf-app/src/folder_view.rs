@@ -4297,7 +4297,7 @@ impl FolderView {
         let go_on = stripes_go_on(cx);
         let heat_now = self.tints_by_age(cx.global::<crate::settings::Settings>()).then(now_ms);
         let p = Palette::for_window(window);
-        let row_icons = icons::RowIcons::new(cx.global::<crate::settings::Settings>(), p.dark, px(COL_ROW_H));
+        let row_icons = icons::RowIcons::new(cx.global::<crate::settings::Settings>(), p.dark, px(COL_ROW_H)).no_glass_if(matches!(self.location(), Location::Shell { .. }));
         // Settings › "Colour file names by type" (issue 2324)
         let name_colors = crate::themes::name_colors(cx.global::<crate::settings::Settings>().file_type_colors, p.dark);
         let compare_marks = self.compare_marks(cx);
@@ -9180,7 +9180,11 @@ impl FolderView {
             && matches!(style, GridStyle::Tiles | GridStyle::Cards)
             && cx.global::<crate::settings::Settings>().thumb_real_size
             && icons::thumbnail_tells_real_size(e);
-        let thumb = parent.and_then(|d| {
+        // HyperGlass folders and zips (a setting), before a thumbnail or an icon is asked for. Not in a virtual folder.
+        let glass = parent
+            .filter(|_| !matches!(self.location(), Location::Shell { .. }))
+            .and_then(|d| self.images.update(cx, |c, cx| c.glass_picture(d, e, box_px, !p.dark, thumbs_on, cx)));
+        let thumb = parent.filter(|_| glass.is_none()).and_then(|d| {
             self.images.update(cx, |c, cx| {
                 if real_size {
                     c.thumbnail_real(d, e, thumb_px, box_px, cx)
@@ -9207,8 +9211,9 @@ impl FolderView {
             // (kept by the item's object id, size and time: a refresh of the folder keeps it, see `image_cache::device_thumb_key`)
             self.images.update(cx, |c, cx| c.device_thumb(&parsing, size, modified, crate::image_cache::ui_px(thumb_px), cx))
         });
+        let thumb = thumb.or_else(|| glass.clone().flatten());
         // Keep the placeholder out of the thumbnail layout, including its size and video badge.
-        let (thumb, placeholder) = if thumb.is_none() && let Some(d) = parent {
+        let (thumb, placeholder) = if thumb.is_none() && glass.is_none() && let Some(d) = parent {
             let windows = cx.global::<crate::settings::Settings>().windows_placeholder_icons.applies(e.is_dir());
             let icon = self.images.update(cx, |c, cx| c.file_placeholder(d, e, thumb_px, windows, cx));
             let placeholder = windows || icon.is_some();
@@ -9225,7 +9230,7 @@ impl FolderView {
         if style == GridStyle::Photos && !e.is_dir() && matches!(cat, Category::Image | Category::Video) {
             return Some(self.photo_cell(vi, ei, part, thumb, placeholder, cat, dim, g, cx));
         }
-        let is_thumb = !placeholder && icons::has_thumbnail(e);
+        let is_thumb = !placeholder && glass.is_none() && icons::has_thumbnail(e);
         // a tagged item keeps the color of its first tag as a dot on its icon's corner (the sidebar tree and the Details list have
         // it too: issue 1011)
         let tag_dot = self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx));
@@ -9247,7 +9252,8 @@ impl FolderView {
             }
             None => {
                 let side = visual_px * icon::TILE_FALLBACK;
-                (icons::loading_icon(side, p.dark, (!placeholder).then_some(cat)), side, (visual_px, visual_px))
+                // (glass on its way: nothing for a moment)
+                (icons::loading_icon(side, p.dark, (!placeholder && glass.is_none()).then_some(cat)), side, (visual_px, visual_px))
             }
         };
         let wave = sound.and_then(|path| crate::sound_tiles::tile(path, e, visual_px, &p, cx.entity_id(), cx));
@@ -13626,7 +13632,7 @@ impl FolderView {
         let list_text = crate::settings::list_text_px(window);
         let search_mode = self.is_search();
         let prefs = cx.global::<crate::settings::Settings>();
-        let row_icons = icons::RowIcons::new(prefs, p.dark, self.row_h());
+        let row_icons = icons::RowIcons::new(prefs, p.dark, self.row_h()).no_glass_if(matches!(self.location(), Location::Shell { .. }));
         let ext = ExtDisplay::from_settings(prefs);
         // Settings › "Colour file names by type" (issue 2324)
         let name_colors = crate::themes::name_colors(prefs.file_type_colors, p.dark);

@@ -104,6 +104,10 @@ mod i18n;
 #[cfg(test)]
 pub(crate) use rf_i18n::i18n_en;
 mod folder_history;
+mod glass_icon;
+// (reads folders with Windows' own calls; elsewhere a glass folder stays empty)
+#[cfg(windows)]
+mod glass_inside;
 mod folder_view;
 mod icons;
 mod icon_theme;

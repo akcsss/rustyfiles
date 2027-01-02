@@ -1818,7 +1818,8 @@ pub struct Settings {
     pub icon_theme: IconThemePref,
     /// Folder name of a freedesktop pack under `%APPDATA%\rustyfiles\icon-themes` (empty = none).
     pub icon_theme_pack: String,
-    /// HyperGlass icons: the folders on rustyfiles' own desktop are drawn as glass over the wallpaper.
+    /// HyperGlass icons: folders on rustyfiles' own desktop are drawn as glass over the wallpaper, and folders and zips in the file
+    /// lists as see-through glass.
     pub hyperglass_icons: bool,
     /// The icons of the interface itself: buttons, menus, Settings.
     pub interface_icons: InterfaceIcons,
